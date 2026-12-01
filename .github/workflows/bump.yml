@@ -1,0 +1,109 @@
+# Sets the cctrack cask to the latest release of CadworkNA/cctrack, every hour and by hand. The new cask is checked
+# as in ci.yml (scripts/check-cask.sh) before it reaches main, so a release that does not install, or is not signed
+# as expected, never reaches brew users. Only this repository's own token writes here: no other repository holds a
+# key to it.
+# GitHub disables a schedule after 60 days without a commit to the repository: enable the workflow again then, or
+# run it by hand after a release (gh workflow run bump.yml --repo CadworkNA/homebrew-tap).
+# Values reach scripts only through env: never ${{ }} inside run blocks (script injection).
+name: Bump
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: bump
+  cancel-in-progress: false
+
+jobs:
+  # Cheap, on Linux: most hours there is nothing new.
+  find:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    permissions:
+      contents: read
+
+    outputs:
+      version: ${{ steps.latest.outputs.version }}
+      sha256: ${{ steps.latest.outputs.sha256 }}
+      newer: ${{ steps.latest.outputs.newer }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # The hash is the one GitHub computed for the uploaded zip, and SHA256SUMS of the release must say the same.
+      # Only ever forwards: a release of an older line does not take the cask back.
+      - name: Latest release of cctrack
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: CadworkNA/cctrack
+        run: |
+          set -euo pipefail
+          tag="$(gh api "repos/$SOURCE/releases/latest" --jq .tag_name)"
+          [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "The latest release has the tag '$tag', not vX.Y.Z." >&2; exit 1; }
+          version="${tag#v}"
+          name="cctrack-$version-macos.zip"
+          # The name holds nothing but the digits and dots of the tag checked above.
+          digest="$(gh api "repos/$SOURCE/releases/tags/$tag" --jq "[.assets[] | select(.name == \"$name\") | .digest] | join(\" \")")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Release $tag has no $name with a SHA-256 digest: '$digest'." >&2; exit 1; }
+          sha256="${digest#sha256:}"
+          gh release download "$tag" --repo "$SOURCE" --pattern SHA256SUMS --dir "$RUNNER_TEMP"
+          listed="$(awk -v name="$name" '{ sub(/\r$/, "") } $2 == name { print $1 }' "$RUNNER_TEMP/SHA256SUMS")"
+          [[ "$listed" == "$sha256" ]] || { echo "SHA256SUMS of $tag says '$listed' for $name; GitHub says $sha256." >&2; exit 1; }
+          current="$(sed -n -E 's/^  version "(.*)"$/\1/p' Casks/cctrack.rb)"
+          newer=false
+          if [[ "$current" != "$version" && "$(printf '%s\n%s\n' "$current" "$version" | sort -V | tail -n 1)" == "$version" ]]; then
+            newer=true
+          fi
+          echo "The cask is at $current, the latest release is $version: newer=$newer."
+          { echo "version=$version"; echo "sha256=$sha256"; echo "newer=$newer"; } >> "$GITHUB_OUTPUT"
+
+  bump:
+    needs: find
+    if: needs.find.outputs.newer == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 20
+
+    permissions:
+      contents: write # the push to main
+
+    env:
+      VERSION: ${{ needs.find.outputs.version }}
+      SHA256: ${{ needs.find.outputs.sha256 }}
+      HOMEBREW_NO_ANALYTICS: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Set the version and the hash of the cask
+        run: bash scripts/set-cask.sh "$VERSION" "$SHA256"
+
+      - name: Check the cask
+        run: bash scripts/check-cask.sh
+
+      # The token is given to this step only, after everything else has run.
+      - name: Push
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet; then
+            echo "The cask is at $VERSION already."
+            exit 0
+          fi
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit --message "cctrack $VERSION" -- Casks/cctrack.rb
+          git push "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY.git" HEAD:main
