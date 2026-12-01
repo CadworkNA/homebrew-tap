@@ -33,5 +33,9 @@ jobs:
         with:
           persist-credentials: false
 
+      # brew audit asks the GitHub API about the cask's repository: without a token the runner's address soon runs
+      # out of anonymous requests. This token only reads.
       - name: Check the cask
+        env:
+          HOMEBREW_GITHUB_API_TOKEN: ${{ github.token }}
         run: bash scripts/check-cask.sh

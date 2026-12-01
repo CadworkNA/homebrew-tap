@@ -66,14 +66,15 @@ jobs:
           echo "The cask is at $current, the latest release is $version: newer=$newer."
           { echo "version=$version"; echo "sha256=$sha256"; echo "newer=$newer"; } >> "$GITHUB_OUTPUT"
 
-  bump:
+  # The new cask, installed for real on macOS, with a token that only reads.
+  check:
     needs: find
     if: needs.find.outputs.newer == 'true'
     runs-on: macos-latest
     timeout-minutes: 20
 
     permissions:
-      contents: write # the push to main
+      contents: read
 
     env:
       VERSION: ${{ needs.find.outputs.version }}
@@ -92,9 +93,33 @@ jobs:
         run: bash scripts/set-cask.sh "$VERSION" "$SHA256"
 
       - name: Check the cask
+        env:
+          HOMEBREW_GITHUB_API_TOKEN: ${{ github.token }}
         run: bash scripts/check-cask.sh
 
-      # The token is given to this step only, after everything else has run.
+  # The same two lines again, in a job that installs and runs nothing: only here can the token write.
+  push:
+    needs: [find, check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    permissions:
+      contents: write # the push to main
+
+    env:
+      VERSION: ${{ needs.find.outputs.version }}
+      SHA256: ${{ needs.find.outputs.sha256 }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Set the version and the hash of the cask
+        run: bash scripts/set-cask.sh "$VERSION" "$SHA256"
+
       - name: Push
         env:
           GH_TOKEN: ${{ github.token }}
